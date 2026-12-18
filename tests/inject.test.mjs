@@ -9,7 +9,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { isUserSession, dedupeKey, renderGapLine } from '../lib/inject.js'
+import { isUserSession, dedupeKey, renderGapLine, installInject } from '../lib/inject.js'
 import { EMPTY_LEDGER, recordItem } from '../lib/ledger.js'
 
 const NOW = 1_760_000_000_000
@@ -78,4 +78,30 @@ test('读数是一行（多行会挤占执行路径）', () => {
   assert.equal(r.ok, true)
   const line = renderGapLine(r.ledger, 30, NOW)
   assert.equal(line.includes('\n'), false, '注入读数必须单行')
+})
+
+test('成功压缩 ⇒ 清本会话去重键并在下一 pre-step 重注一次；失败压缩与别会话不清', async () => {
+  const SID = 'session-11111111-1111-4111-8111-111111111111'
+  const OTHER = 'session-22222222-2222-4222-8222-222222222222'
+  const gap = recordItem(EMPTY_LEDGER, { surface: 'service:3220', verdict: 'proof_gap' }, NOW, idGen)
+  const handlers = []
+  const ctx = { on(event, fn) { handlers.push({ event, fn }); return () => {} } }
+  installInject(ctx, { loadLedger: () => gap.ledger, staleDays: 30, now: () => NOW })
+  const pre = handlers.find((x) => x.event === 'agent/pre-step').fn
+  const step = (sid) => pre({ agent: { session: { id: sid } } }, async () => ({ kind: 'enter', messages: [] }))
+  const emit = async (name, ...args) => {
+    for (const h of handlers.filter((x) => x.event === name)) await h.fn(...args)
+  }
+  assert.equal((await step(SID)).messages.length, 1, '首步注入')
+  assert.equal((await step(SID)).messages.length, 0, '同小时同内容去重')
+
+  await emit('session/event', { id: SID }, { type: 'compaction/end', data: { error: '压缩失败' } })
+  assert.equal((await step(SID)).messages.length, 0, '失败压缩没有替换上下文，不得重注')
+
+  await emit('session/event', { id: OTHER }, { type: 'compaction/summary', data: {} })
+  assert.equal((await step(SID)).messages.length, 0, '别的会话压缩不得清本会话去重键')
+
+  await emit('session/event', { id: SID }, { type: 'compaction/summary', data: {} })
+  assert.equal((await step(SID)).messages.length, 1, '成功压缩后下一 pre-step 立即重注一次')
+  assert.equal((await step(SID)).messages.length, 0, '重注后再次去重')
 })

@@ -13,6 +13,8 @@
  *
  * 去重（防刷屏）：`agent/pre-step` 每 step 触发，一个长 turn 里有几十个 step。
  * 键 = 会话 + 小时 + 读数内容 ⇒ 内容变了立刻带新读数、跨小时重注入、其余不重复。
+ * 成功压缩（compaction/summary）替换上下文 ⇒ 清本会话去重键，下一 pre-step 立即重注；
+ * 失败压缩不清（同 project-state / task-journal）。
  *
  * 尾部追加（缓存友好）：动态注入统一放批次末尾，避免插在历史中部破坏前缀缓存。
  */
@@ -77,6 +79,11 @@ const SEEN_CAP = 500
 /** 安装注入：每个 pre-step 检查一次，命中即把一行读数追加进本 step 的消息批次末尾。 */
 export function installInject(ctx: Context, deps: InjectDeps): void {
   const seen = new Set<string>()
+  ctx.on('session/event', (session: { id?: string }, event: { type?: string }) => {
+    if (event?.type !== 'compaction/summary') return
+    const prefix = String(session?.id ?? '') + '|'
+    for (const key of seen) if (key.startsWith(prefix)) seen.delete(key)
+  })
   // DSH 类型漂移（同 longhorizon 的处理）：pre-step 事件重载后 TS 无法匹配监听器签名，
   // 运行时契约未变——用宽松类型绕开重载匹配。
   ctx.on('agent/pre-step', (async (payload: any, next: any) => {
