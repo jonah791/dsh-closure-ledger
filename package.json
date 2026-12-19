@@ -1,6 +1,6 @@
 {
   "name": "dsh-closure-ledger",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "闭合账本：给「我判过什么、凭什么」一个归宿——把「清白」从叙述变成可对账、可反驳、可修正的条目；判 cleared 必须指名控制并给出位置指针",
   "type": "module",
   "main": "lib/index.js",

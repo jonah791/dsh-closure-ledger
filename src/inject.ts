@@ -106,7 +106,18 @@ export function installInject(ctx: Context, deps: InjectDeps): void {
   ctx.on('session/event', (session: { id?: string }, event: { type?: string }) => {
     if (event?.type !== 'compaction/summary') return
     const sid = String(session?.id ?? '')
-    if (sid !== '') needsVisibilityCheck.add(sid)
+    if (!isUserSession(sid)) return
+    const prefix = sid + '|'
+    let injected = false
+    for (const key of seen.keys()) {
+      if (key.startsWith(prefix)) { injected = true; break }
+    }
+    if (!injected) return
+    if (needsVisibilityCheck.size >= SEEN_CAP) {
+      needsVisibilityCheck.clear()
+      seen.clear()
+    }
+    needsVisibilityCheck.add(sid)
   })
   // DSH 类型漂移（同 longhorizon 的处理）：pre-step 事件重载后 TS 无法匹配监听器签名，
   // 运行时契约未变——用宽松类型绕开重载匹配。
