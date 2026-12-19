@@ -13,8 +13,9 @@
  *
  * 去重（防刷屏）：`agent/pre-step` 每 step 触发，一个长 turn 里有几十个 step。
  * 键 = 会话 + 小时 + 读数内容 ⇒ 内容变了立刻带新读数、跨小时重注入、其余不重复。
- * 成功压缩（compaction/summary）替换上下文 ⇒ 清本会话去重键，下一 pre-step 立即重注；
- * 失败压缩不清（同 project-state / task-journal）。
+ * 成功压缩（compaction/summary）后，在下一 pre-step 核对旧注入是否仍在模型可见表层：
+ * 已被替换掉才清键并重注；压力压缩保留尾部、旧注入仍可见时保留去重键，不重复注入。
+ * 读不到会话表层时退化为清键重注（宁可多一条也不漏）；失败压缩与别会话不触发。
  *
  * 尾部追加（缓存友好）：动态注入统一放批次末尾，避免插在历史中部破坏前缀缓存。
  */
@@ -76,13 +77,36 @@ export interface InjectDeps {
 /** 去重集合上限（护栏：长期运行不得无限增长；清空只导致一次重复注入） */
 const SEEN_CAP = 500
 
+/**
+ * 读取当前模型可见消息的 id。返回 null 表示读不到（用旧行为兜底：清键后重注）。
+ * 去重键只对「上一条注入真的被替换掉」失效；不能仅凭发生过成功压缩就假定它消失。
+ */
+function visibleMessageIds(session: unknown): Set<string> | null {
+  try {
+    const read = (session as { deriveMessages?: () => readonly unknown[] } | undefined)?.deriveMessages
+    if (typeof read !== 'function') return null
+    const messages = read.call(session)
+    if (!Array.isArray(messages)) return null
+    const ids = new Set<string>()
+    for (const message of messages) {
+      if (message !== null && typeof message === 'object' && 'id' in message && typeof message.id === 'string') {
+        ids.add(message.id)
+      }
+    }
+    return ids
+  } catch {
+    return null
+  }
+}
+
 /** 安装注入：每个 pre-step 检查一次，命中即把一行读数追加进本 step 的消息批次末尾。 */
 export function installInject(ctx: Context, deps: InjectDeps): void {
-  const seen = new Set<string>()
+  const seen = new Map<string, string>()
+  const needsVisibilityCheck = new Set<string>()
   ctx.on('session/event', (session: { id?: string }, event: { type?: string }) => {
     if (event?.type !== 'compaction/summary') return
-    const prefix = String(session?.id ?? '') + '|'
-    for (const key of seen) if (key.startsWith(prefix)) seen.delete(key)
+    const sid = String(session?.id ?? '')
+    if (sid !== '') needsVisibilityCheck.add(sid)
   })
   // DSH 类型漂移（同 longhorizon 的处理）：pre-step 事件重载后 TS 无法匹配监听器签名，
   // 运行时契约未变——用宽松类型绕开重载匹配。
@@ -91,17 +115,25 @@ export function installInject(ctx: Context, deps: InjectDeps): void {
     if (decision.kind !== 'enter') return decision
     const sid = String(payload.agent?.session?.id ?? '')
     if (!isUserSession(sid)) return decision
+    if (needsVisibilityCheck.delete(sid)) {
+      const prefix = sid + '|'
+      const visible = visibleMessageIds(payload.agent?.session)
+      for (const [key, messageId] of seen) {
+        if (!key.startsWith(prefix)) continue
+        if (visible === null || !visible.has(messageId)) seen.delete(key)
+      }
+    }
     const nowMs = deps.now !== undefined ? deps.now() : Date.now()
     const line = renderGapLine(deps.loadLedger(), deps.staleDays, nowMs)
     if (line === '') return decision
     const key = dedupeKey(sid, line, new Date(nowMs))
     if (seen.has(key)) return decision
-    if (seen.size >= SEEN_CAP) seen.clear()
-    seen.add(key)
     const msg = createUserMessage({
       content: [{ type: 'text', text: line }],
       source: { kind: 'dsh-closure-ledger' },
     })
+    if (seen.size >= SEEN_CAP) seen.clear()
+    seen.set(key, msg.id)
     return { ...decision, messages: [...decision.messages, msg] }
   }) as any, { prepend: true })
 }

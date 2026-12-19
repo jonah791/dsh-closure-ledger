@@ -105,3 +105,31 @@ test('成功压缩 ⇒ 清本会话去重键并在下一 pre-step 重注一次�
   assert.equal((await step(SID)).messages.length, 1, '成功压缩后下一 pre-step 立即重注一次')
   assert.equal((await step(SID)).messages.length, 0, '重注后再次去重')
 })
+
+test('压力压缩保留尾部且旧注入仍可见 ⇒ 不重复重注；真正被替换掉才重注一次', async () => {
+  const SID = 'session-11111111-1111-4111-8111-111111111111'
+  const gap = recordItem(EMPTY_LEDGER, { surface: 'service:3221', verdict: 'proof_gap' }, NOW, idGen)
+  const handlers = []
+  const ctx = { on(event, fn) { handlers.push({ event, fn }); return () => {} } }
+  installInject(ctx, { loadLedger: () => gap.ledger, staleDays: 30, now: () => NOW })
+  const pre = handlers.find((x) => x.event === 'agent/pre-step').fn
+  const visible = []
+  const session = { id: SID, deriveMessages: () => visible }
+  const step = () => pre({ agent: { session } }, async () => ({ kind: 'enter', messages: [] }))
+  const emit = async (name, ...args) => {
+    for (const h of handlers.filter((x) => x.event === name)) await h.fn(...args)
+  }
+  const first = await step()
+  assert.equal(first.messages.length, 1, '首步注入')
+  visible.push(first.messages[0])
+
+  await emit('session/event', { id: SID }, { type: 'compaction/summary', data: {} })
+  assert.equal((await step()).messages.length, 0, '旧注入仍在可见尾部，重注会造成重复一条')
+
+  visible.length = 0
+  await emit('session/event', { id: SID }, { type: 'compaction/summary', data: {} })
+  const replay = await step()
+  assert.equal(replay.messages.length, 1, '旧注入已被替换出表层后必须重注')
+  visible.push(replay.messages[0])
+  assert.equal((await step()).messages.length, 0, '重注后恢复去重')
+})
